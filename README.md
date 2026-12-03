@@ -95,9 +95,12 @@ The system needs:
 - Optional: `zramSwap.enable = true;` (or `ZRAM_SIZE=16G` in `run.conf`,
   which makes one with sudo before `play` when none is on).
 
-`MANGOHUD=1` in `run.conf` shows MangoHud with two lines of the game's log:
-the pipelines still being made and the draws dropped a frame
-(`tools/hud-status.sh`; Right Shift+F12 hides it).
+`MANGOHUD=1` in `run.conf` shows MangoHud in place of VIctory's panel (which
+starts hidden then; F3 still shows it), with the panel's figures: MangoHud's
+own (frames, 1% low, card, processor, memory) and VIctory's from the game's
+log, read once a second (`tools/hud-status.sh`: draws, dropped, the card's
+wait, preparing and copying, transfers, the texture queue, the pipelines
+still being made, the card's heap, the xmem pools). Right Shift+F12 hides it.
 
 ## Known problems
 

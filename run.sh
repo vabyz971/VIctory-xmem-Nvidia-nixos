@@ -72,28 +72,58 @@ if [ -f "$root/run.conf" ]; then
   set +a
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
-# MANGOHUD=1: MangoHud's overlay (shell.nix makes its layer visible), with
-# the pipelines still being made and the draws dropped from the log.
+# MANGOHUD=1: MangoHud's overlay in place of VIctory's own panel (which then
+# starts hidden: F3 still shows it), with the panel's figures: MangoHud's own
+# (frames, card, processor, memory) and VIctory's from the log
+# (tools/hud-status.sh). MangoHud's table has three cells a row and every
+# custom_text or exec takes the next one: a row here is a label and two
+# figures. Right Shift+F12 hides it.
 if [ "${MANGOHUD:-0}" = 1 ]; then
+  export VICTORY_PANEL=${VICTORY_PANEL:-0}
   export MANGOHUD_CONFIGFILE=$state/MangoHud.conf
+  hud="exec=$root/tools/hud-status.sh"
   cat > "$MANGOHUD_CONFIGFILE" <<EOF
 legacy_layout=false
 position=top-left
+background_alpha=0.6
+round_corners=8
+font_size=20
+toggle_hud=Shift_R+F12
+custom_text_center=VIctory xmem
 fps
+fps_metrics=avg,0.01
 frametime
 frame_timing
 gpu_stats
 gpu_temp
+gpu_core_clock
 vram
 cpu_stats
+cpu_temp
 ram
 swap
-# MangoHud 0.8.3 shows these two figures the other way round: each exec here is under the other's label
+procmem
+custom_text=Draws
+$hud draws
+$hud dropped
+custom_text=Wait/Prep
+$hud wait
+$hud prep
+custom_text=Copy/Xfer
+$hud copy
+$hud transfers
+custom_text=Textures
+$hud due
+$hud waiting
+custom_text=Card heap
+$hud cardused
+$hud cardbudget
+custom_text=xmem pool
+$hud xmemv
+$hud xmemr
 custom_text=Pipelines
-exec=$root/tools/hud-status.sh dropped
-custom_text=Dropped
-exec=$root/tools/hud-status.sh pipelines
-toggle_hud=Shift_R+F12
+$hud pipelines
+custom_text=to make
 EOF
 fi
 # ZRAM_SIZE=16G: compressed swap in RAM before the game starts (tools/zram.sh).
