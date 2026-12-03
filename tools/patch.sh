@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -eu
 source "$(dirname "$(readlink -f "$0")")/../env.sh"
 name=${1:-}

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 sdk=$root/deps/msvc

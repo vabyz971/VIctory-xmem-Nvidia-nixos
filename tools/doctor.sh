@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # What this setup needs of the machine, each with PASS, WARN or FAIL and why.
 #
 #   run.sh doctor            every check

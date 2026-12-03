@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 server=$root/deps/wineserver/server/wineserver

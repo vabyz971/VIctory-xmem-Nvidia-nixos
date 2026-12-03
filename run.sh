@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 mode=$1; shift
 case "$mode" in
@@ -72,6 +72,34 @@ if [ -f "$root/run.conf" ]; then
   set +a
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# MANGOHUD=1: MangoHud's overlay (shell.nix makes its layer visible), with
+# the pipelines still being made and the draws dropped from the log.
+if [ "${MANGOHUD:-0}" = 1 ]; then
+  export MANGOHUD_CONFIGFILE=$state/MangoHud.conf
+  cat > "$MANGOHUD_CONFIGFILE" <<EOF
+legacy_layout=false
+position=top-left
+fps
+frametime
+frame_timing
+gpu_stats
+gpu_temp
+vram
+cpu_stats
+ram
+swap
+# MangoHud 0.8.3 shows these two figures the other way round: each exec here is under the other's label
+custom_text=Pipelines
+exec=$root/tools/hud-status.sh dropped
+custom_text=Dropped
+exec=$root/tools/hud-status.sh pipelines
+toggle_hud=Shift_R+F12
+EOF
+fi
+# ZRAM_SIZE=16G: compressed swap in RAM before the game starts (tools/zram.sh).
+if [ "$mode" = play ] && [ -n "${ZRAM_SIZE:-}" ]; then
+  "$root/tools/zram.sh" "$ZRAM_SIZE" || echo "zram: not made, the game starts without it"
+fi
 # VICTORY_UM_LAYER_DISABLE=1: without NVIDIA's layer (unified memory then
 # falls back to copies). The layer is named in VK_INSTANCE_LAYERS, and the
 # loader keeps a layer named there whatever its disable_environment says.

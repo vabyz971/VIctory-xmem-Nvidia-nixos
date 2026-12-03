@@ -69,6 +69,36 @@ PASS, WARN or FAIL with why; `play` prints its warnings in short.
   (rustup), glslang, meson's needs; `setup.sh` names what is missing with the
   command that installs it on Debian/Ubuntu/Mint, Fedora and Arch.
 
+## NixOS
+
+Tested on NixOS (RTX 3080 Ti 12 GB, driver 620.73, niri). `shell.nix` brings
+the build tools, and the libraries Proton's Linux side loads that the Steam
+runtime gives it otherwise (Vulkan loader, X11/Wayland, PulseAudio, SDL for
+gamepads, FreeType). Run every script inside it, quoted:
+
+```
+nix-shell --run ./setup.sh
+nix-shell --run './run.sh shaders'
+nix-shell --run './run.sh play'
+```
+
+The system needs:
+
+- `programs.nix-ld.enable = true;` Proton's binaries are made for FHS systems.
+- `hardware.graphics.enable = true;` with the NVIDIA driver; the Vulkan ICD is
+  taken from `/run/opengl-driver`.
+- `steam-run` for GE-Proton 11 and later (`programs.steam.enable = true;` has
+  it): those start every program through their 32-bit loader, and nix-ld
+  has no `/lib/ld-linux.so.2`; `env.sh` then runs Wine through `steam-run`.
+  GE-Proton 10 (with `wine64`) runs without it. Pick one with
+  `PROTON=/path/to/GE-ProtonX` in `run.conf`.
+- Optional: `zramSwap.enable = true;` (or `ZRAM_SIZE=16G` in `run.conf`,
+  which makes one with sudo before `play` when none is on).
+
+`MANGOHUD=1` in `run.conf` shows MangoHud with two lines of the game's log:
+the pipelines still being made and the draws dropped a frame
+(`tools/hud-status.sh`; Right Shift+F12 hides it).
+
 ## Known problems
 
 - Only Ada (RTX 40) is tested here. An RTX 3090 (Ampere) on driver 595 was

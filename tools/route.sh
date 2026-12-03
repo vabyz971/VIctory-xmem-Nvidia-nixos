@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # A fixed short playthrough of the prologue, for measuring runs against each
 # other: the same input at the same moments every time. Starts the game
 # (run.sh play, the account picker passed), waits for the world to run, then
