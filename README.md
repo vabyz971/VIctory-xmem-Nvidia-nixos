@@ -45,8 +45,9 @@ it, 16.1-18.5 without: `VICTORY_BVH_BUILDER=0`).
 ## Tested on
 
 One machine: Ryzen 7 5800X, 32 GB RAM, RTX 4070 12 GB (Ada), Linux Mint /
-Ubuntu 24.04 base under X11 (Cinnamon), NVIDIA 615.71.09 with the open kernel
-modules, GE-Proton 11-15, 2560x1440. Nothing else has been run here yet.
+Ubuntu 24.04 base under X11 (Cinnamon), NVIDIA 620.73.04 (since 2026-12-03;
+615.71.09 before) with the open kernel modules, GE-Proton 11-15, 2560x1440.
+Nothing else has been run here yet.
 
 `./run.sh doctor` checks a machine against this (driver, kernel modules,
 Resizable BAR, Vulkan extensions, card, Proton, RAM, disk, desktop) and says
@@ -54,10 +55,11 @@ PASS, WARN or FAIL with why; `play` prints its warnings in short.
 
 ## Needs
 
-- An NVIDIA RTX card with the open kernel modules, driver 615 (tested here;
-  595 was reported to work on an RTX 3090; avoid 620.70.x, which can
-  freeze the desktop on failed GPU mappings:
-  [NVIDIA PR #1542](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1542)).
+- An NVIDIA RTX card with the open kernel modules, driver 620.73 or 615
+  (both tested here: 620.73.04 and 615.71.09; 595 was reported to work on an
+  RTX 3090). Avoid 620.70.x, untested here, which can freeze the desktop on
+  failed GPU mappings:
+  [NVIDIA PR #1542](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1542).
 - Resizable BAR on (BIOS: Above 4G Decoding and Re-Size BAR).
 - At least 12 GB of VRAM. Cards with 8 GB do not get to the world (reported):
   in the world the card holds ~8.6 GB here (RTX 4070 12 GB, driver budget
@@ -104,6 +106,11 @@ still being made, the card's heap, the xmem pools). Right Shift+F12 hides it.
 
 ## Known problems
 
+- With driver 620.73 the player character's lips look pursed and pushed
+  forward (not with 615.71.09); the cause is not found yet. It comes from
+  the face network's programs (leaving them out gives a neutral mouth), and
+  was not their translation's rounding of 16-bit floats, its forms for
+  32-lane waves, nor the 16-bit typed buffer path, each tried on its own.
 - Only Ada (RTX 40) is tested here. An RTX 3090 (Ampere) on driver 595 was
   reported to work (~14 fps over 40 minutes with ray tracing, the card the
   limit). Its world was black for the first 10-20 minutes before: NVIDIA's
@@ -163,6 +170,8 @@ path this came from). Edit under `deps/<name>`, rebuild with
 `./setup.sh <name>`, save with `tools/patch.sh <name>`.
 
 ## Credits
+
+This is a re-upload: the previous account got nuked. The earlier repository was CrumblePaste/VIctory-xmem-nvidia.
 
 [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) by lobomfz, the
 unified memory this builds on;

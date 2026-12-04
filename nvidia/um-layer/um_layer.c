@@ -518,6 +518,8 @@ static void
 memory_line(void)
 {
    char budget[512] = "";
+   uint64_t card_used = 0; /* the first device-local heap's use, as the driver says it */
+   bool card_seen = false;
    pthread_mutex_lock(&objects_lock);
    Device *d = watched;
    if (d && d->instance->GetPhysicalDeviceMemoryProperties2) {
@@ -531,9 +533,15 @@ memory_line(void)
                        p.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT ? " (card)" : "",
                        (unsigned long long)(b.heapUsage[h] >> 20), (unsigned long long)(b.heapBudget[h] >> 20),
                        (unsigned long long)(p.memoryProperties.memoryHeaps[h].size >> 20));
+      for (uint32_t h = 0; h < p.memoryProperties.memoryHeapCount && !card_seen; h++)
+         if (p.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+            card_used = b.heapUsage[h];
+            card_seen = true;
+         }
    }
    pthread_mutex_unlock(&objects_lock);
    char kinds[2][256];
+   uint64_t card_held = 0;
    pthread_mutex_lock(&held_lock);
    for (int card = 0; card < 2; card++) {
       size_t n = 0;
@@ -541,12 +549,21 @@ memory_line(void)
          n += snprintf(kinds[card] + n, sizeof(kinds[card]) - n, "%s%s %llu MB (%llu)", k ? ", " : "", kind_names[k],
                        (unsigned long long)(held_bytes[card][k] >> 20), (unsigned long long)held_count[card][k]);
    }
+   for (int k = 0; k < K_KINDS; k++)
+      card_held += held_bytes[1][k];
    pthread_mutex_unlock(&held_lock);
+   /* What the driver holds on the card beyond every allocation the layer saw
+    * (its own: per-thread local memory of the pipelines run, internal
+    * objects; it grows by itself, e.g. +1 GB at once with no allocation). */
+   char own[64] = "";
+   if (card_seen)
+      snprintf(own, sizeof(own), "; the driver's own on the card: %lld MB",
+               (long long)((int64_t)card_used - (int64_t)card_held) / (1 << 20));
    char when[16];
    struct tm tm;
    time_t t = time(NULL);
    strftime(when, sizeof(when), "%H:%M:%S", gmtime_r(&t, &tm));
-   say(1, "memory at %s UTC: %s; allocated on the card: %s; in RAM: %s", when, budget, kinds[1], kinds[0]);
+   say(1, "memory at %s UTC: %s; allocated on the card: %s; in RAM: %s%s", when, budget, kinds[1], kinds[0], own);
 }
 
 static void

@@ -136,6 +136,19 @@ pub fn run(
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
     println!("console        {}", victory_hle::console::current().name());
+    // Series S: the title's upscaler picker chooses its console FidelityFX
+    // (`amd_fidelityfx_upscaler_xbox.dll`), which the host policy refuses, so
+    // the FSR passes fail: the interface draws but the 3D scene stays black
+    // (lobomfz/VIctory-xmem#39, #92). Keep the title's own upscaler (6;
+    // 720p -> 1080p at a 1080p output) unless run.conf or the command line
+    // chose another. `VICTORY_UPSCALER` always wins over this default.
+    if matches!(console, Console::SeriesS)
+        && std::env::var("VICTORY_UPSCALER").map_or(true, |v| v.trim().is_empty())
+    {
+        // SAFETY: no title code has run yet.
+        unsafe { std::env::set_var("VICTORY_UPSCALER", "6") };
+        println!("series s       upscaler: the title's own (6); the console's FidelityFX is refused on the host");
+    }
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());

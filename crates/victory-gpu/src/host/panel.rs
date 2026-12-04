@@ -42,6 +42,10 @@ const EVERY: Duration = Duration::from_millis(250);
 const GRAPH_BARS: usize = 110;
 const WINDOW_SAMPLES: usize = 240;
 const HITCH_MS: f64 = 80.0;
+
+/// Frames of [`HITCH_MS`] or more since the start (the panel's own count
+/// keeps 10 s), for the play log's frame line.
+pub(crate) static HITCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const UPLOADS: usize = 4;
 
 const MODE_HIDDEN: u8 = 0;
@@ -1629,6 +1633,7 @@ impl Panel {
             }
             self.frame_times_ms.push_back(dt_ms as f32);
             if dt_ms >= HITCH_MS {
+                HITCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.hitches.push_back(now);
                 self.last_hitch = Some((dt_ms, now));
             }

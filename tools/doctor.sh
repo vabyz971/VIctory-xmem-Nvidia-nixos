@@ -20,7 +20,7 @@ say() { # level, what, why
 vnum() { awk -F. '{printf "%d%03d%03d\n", $1, $2, $3}' <<<"$1"; }
 
 # --- The card and its driver -------------------------------------------------
-tested_driver=615.71.09
+tested_driver="620.73.04 and 615.71.09"
 if [ "$VICTORY_GPU" != nvidia ]; then
   say PASS "card" "not NVIDIA: the AMD path (RADV) is upstream's, see README.md"
 else
@@ -41,6 +41,9 @@ else
       say WARN "NVIDIA driver $ver" "not tested here ($tested_driver is); 595 was reported to work (RTX 3090)"
     elif [ "${ver%%.*}" = 615 ]; then
       say PASS "NVIDIA driver $ver" "tested: $tested_driver"
+    elif [[ $ver == 620.73.* ]]; then
+      say PASS "NVIDIA driver $ver" "tested: $tested_driver"
+      say WARN "faces on $ver" "the player character's lips look pursed and pushed forward with 620.73 (not with 615.71); cause not found yet"
     else
       say WARN "NVIDIA driver $ver" "newer than tested ($tested_driver)"
     fi

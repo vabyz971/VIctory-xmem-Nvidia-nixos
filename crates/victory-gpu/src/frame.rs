@@ -72,8 +72,18 @@ pub fn scripted_world() -> Option<std::time::Duration> {
 #[cfg(windows)]
 pub(crate) fn scripted_present() {
     static RANGE: std::sync::LazyLock<Option<(u64, u64)>> = std::sync::LazyLock::new(|| {
-        std::env::var_os("VICTORY_KEYS_WORLD")?;
-        let raw = std::env::var("VICTORY_KEYS_WORLD_DRAWS").ok()?;
+        // (Also for an input tape: `VICTORY_INPUT_RECORD`, `VICTORY_INPUT_REPLAY`,
+        // timed from the world's first frames; 1,000 draws a frame or more
+        // unless set.)
+        let tape = ["VICTORY_INPUT_RECORD", "VICTORY_INPUT_REPLAY"]
+            .iter()
+            .any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()));
+        if std::env::var_os("VICTORY_KEYS_WORLD").is_none() && !tape {
+            return None;
+        }
+        let raw = std::env::var("VICTORY_KEYS_WORLD_DRAWS")
+            .ok()
+            .or_else(|| tape.then(|| "1000:1000000".to_string()))?;
         let (lo, hi) = raw.split_once(':')?;
         let limits = (lo.parse().ok()?, hi.parse().ok()?);
         (limits.0 <= limits.1).then_some(limits)

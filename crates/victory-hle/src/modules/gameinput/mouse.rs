@@ -84,7 +84,8 @@ struct Motion {
 
 impl Motion {
     fn add(&mut self, dx: f32, dy: f32, now: Instant, from_raw: bool) {
-        if dx != 0.0 || dy != 0.0 {
+        // (An input tape records it, or drops it while one plays.)
+        if (dx != 0.0 || dy != 0.0) && super::tape::mouse_moved(dx, dy) {
             self.pending[0] += dx;
             self.pending[1] -= dy;
             if from_raw {
@@ -104,6 +105,10 @@ impl Motion {
     /// within 4 ms (same game frame across the title's camera/HUD subsystems) receive
     /// the exact same stick vector instead of draining to zero.
     fn sample_frame(&mut self, now: Instant, sens: f32, invert: bool) -> [f32; 2] {
+        // An input tape's movements due by now, taken as the real ones are.
+        let [dx, dy] = super::tape::mouse_due();
+        self.pending[0] += dx;
+        self.pending[1] -= dy;
         if let Some(prev) = self.sampled
             && now.duration_since(prev) < Duration::from_millis(4)
         {

@@ -17,7 +17,9 @@ the same calls with what the driver already has. Nothing in Mesa is built.
 | `keep`: unmaps leave the card's view as it was; `HIDDEN` maps are shown when revealed | The same |
 
 What was measured on an RTX 4070, drivers 580 and 615 (`nvidia/um-layer/test_layer.c`
-checks all of it):
+checks all of it; on 620.73.04 too: 0 failures, and over its first day of
+warms and some twenty play runs, shutdowns included, the kernel log held no
+NVRM or Xid line past the module's own at load):
 
 - A dma-buf of any memory type maps more than once and stays one memory with
   the card's writes; a piece of a mapping moves elsewhere with `mremap`.
@@ -280,6 +282,51 @@ the first minute (pool 1,536 MB, two runs); a pool of 2,560 MB did that too
 (two runs, 17-21 frames a second, 0.5 GB more of the card), but has not been
 run for an hour yet, so 1,536 stays the default.
 
+### Tiny copies instead of grey (`VICTORY_NO_NEUTRAL=1`, opt-in)
+
+The neutral texture is grey 0x80, which lit surfaces turn white: grey faces,
+arms and shirts while their textures wait for room. With
+`VICTORY_NO_NEUTRAL=1` such a slot shows, from a frame later, a tiny copy
+of its own texture: its level of at most 16 texels a side, detiled on the
+CPU from title memory. That is the right colours at low detail, until the
+texture itself is shown. The idea and the format and view checks are
+Darner's `noneutral.rs` (which they also keep off by default; their notes
+give no reason beyond a start-up device loss with a stand-in view in a
+typeless format, which the checks here prevent). It is fitted to this host:
+
+- Darner writes each tiny copy into a texture in CPU-written memory. Through
+  vkd3d-proton on NVIDIA such a texture takes 3.5-5.3 ms to make (one on the
+  card: 1-5 us), and its bytes reach the card only by a copy at the next
+  submission. Here a tiny copy is a texture on the card, filled by one copy
+  list a frame on a copy queue of its own. It goes into its slot only once
+  that queue's fence says the copy has run, because lists still running read
+  the slot by index.
+- They are made on a thread of their own, at most 64 a frame and for at most
+  2 ms of CPU time a frame. The thread that records the frame's lists only
+  takes the asks and writes the finished slots.
+- A texture without a level that small (one level only: 1024x1024 or
+  screen-sized) gets none. Reading its whole level took 20-44 ms.
+- Memory is read a frame after the slot was given the neutral texture, not
+  while the title may still be writing it.
+
+QUICK street runs (620.73, 2026-12-03): off, on, and on again after the
+recording thread stopped waiting for the copy thread's lock (it had waited
+up to 20 ms in a frame; then 2.4-4.7 ms at most):
+
+| | off | on | on, last build |
+| --- | --- | --- | --- |
+| fps at the 4 shots | 21.8 / 19.2 / 17.1 / 16.8 | 21.5 / 19.0 / 17.0 / 16.0 | 22.9 / 22.0 / 18.5 / 19.1 |
+| frames of 80 ms or more in the world | 65 | 68 | 45 |
+| slots given a tiny copy instead of grey | - | 18,096 | 17,960 |
+
+On its thread one tiny copy took 36-42 us on average (p50 at most 4 us,
+p99 at most 32 us). No view was refused, the pictures were clean, and the
+kernel log was clean. A line
+in the log every 600 frames (`no neutral:`) says what was done and what it
+cost.
+
+Off by default until an hour-long run.
+
 `run.sh` turns the title's ray tracing structure builder on; its structures
 are built in title memory (`VICTORY_BVH_IN_PLACE=1`), and the memory panel's
 "RT" is render targets.
@@ -375,8 +422,8 @@ They go after the mode (`./run.sh play VICTORY_UM_LOG=2`) or in `run.conf`:
 | `__GL_SHADER_DISK_CACHE_PATH=<dir>` | NVIDIA's shader cache on disk (default `local/nvidia-shaders` for release play runs, `local/nvidia-shaders-<mode>` for `warm` and `shaders`, none for other builds; set in the environment, it is used for all). A new one makes the slow compute pipelines all in its first run |
 | `VICTORY_DISPATCH_WAIT_MS=8000` | What a frame's dispatches wait for their pipelines in all (default: 100 on NVIDIA, 8000 on AMD) |
 | `VICTORY_DRAW_WAIT_MS=500` | The same for draws (default: 50 on NVIDIA, 500 on AMD) |
-| `VICTORY_WARM_LONGEST_S=300` | `warm`: how long one pipeline may take before it counts as one the compiler hangs on (default 45) |
-| `VICTORY_LEAVE_OUT=<hash>,...` | Programs left out of every frame, by their shaders' 16-digit hashes (default on NVIDIA: the two decal-heap defragmenters; empty: none) |
+| `VICTORY_WARM_LONGEST_S=300` | `warm`: how long one pipeline may take before it counts as one the compiler hangs on (default 45; `run.sh` gives 180 on NVIDIA, whose compiler takes 41-79 s for the ray-traced sun shadow pipelines: with 45 every warm listed them as bad and they were never made) |
+| `VICTORY_LEAVE_OUT=<hash>,...` | Programs left out of every frame, by their shaders' 16-digit hashes (default on NVIDIA: the two decal-heap defragmenters; empty: none). Adding the three ray-traced reflection programs `381ef16494cc782d,8e5d070d8d4793ea,6d7fe7745ab9c6d8` to the default list kept the driver's own card memory at 1.2 GB instead of 2.2 GB in most open-world runs (one more grey-face fix while #35 is open), but not always: other heavy ray-tracing programs can still take the extra gigabyte |
 | `VICTORY_PAIR_MEET=0` | Programs whose two host waves can only meet inside branches keep waves of 64, which NVIDIA refuses (default: they meet in pairs) |
 | `VICTORY_PIPELINE_WORKERS=10` | Threads making pipelines (default: two thirds of the processors) |
 | `VICTORY_BVH_BUILDER=0` | Ray tracing structures not built (`run.sh` builds them) |
@@ -384,10 +431,47 @@ They go after the mode (`./run.sh play VICTORY_UM_LOG=2`) or in `run.conf`:
 | `VICTORY_UM_SAMPLER_PLACES=<file>` | The embedded samplers listed there get the same places in NVIDIA's sampler range every run (set by `run.sh` on NVIDIA to `local/sampler-places.txt`; empty: not) |
 | `VICTORY_NV_GOLDEN=1` | Put `local/nvidia-shaders-golden` back over NVIDIA's play cache before each release play run (off by default) |
 | `VICTORY_HELD_NEUTRAL=0` | A texture slot held back for want of room on the card shows what it showed (default: the neutral texture, so decals are not drawn black meanwhile) |
+| `VICTORY_NO_NEUTRAL=1` | A slot that shows the neutral texture shows a tiny copy of its own texture instead (its level of at most 16 texels a side, detiled on the CPU, copied to the card), from a frame later until the texture itself is shown (off by default; after Darner's `noneutral.rs`; see "Tiny copies instead of grey") |
+| `VICTORY_NN_TRACE=<n>` | With `VICTORY_NO_NEUTRAL=1`: the log tells every change of what up to `n` slots show (neutral, tiny copy, the texture itself) |
+| `VICTORY_INPUT_RECORD=<file>`, `VICTORY_INPUT_REPLAY=<file>` | A playthrough's input written to a file, or played back from one, timed from the world's first frames (a Windows path: `Z:\home\...`). The input repeats exactly, the world does not: two replays of a 158 s keyboard-only walk took the same keys at the same times and still parted after 30-40 s (key edges land on ~70 ms frames, the camera follows on its own, traffic differs). Short straight routes repeat, and the prison's guided walk (~85-125 s in the world); NPC models are picked per run, so compare the player's face and skin greyness, over several shots. While one plays only Escape of the real keys counts, and ends it |
+| `VICTORY_TEXTURE_ROOM_CAP_PERCENT=92`, `VICTORY_TEXTURE_ROOM_PERCENT=86` | The two lines past which no new texture is made: the card's use against its budget (92), and its use less the free space of texture blocks plus the room kept for render targets (86) |
+| `VICTORY_TARGETS_SETTLED_MB=1024` | Once render targets hold this much and stopped growing for 20 s, the room kept for them (3 GB less what they hold) goes back to textures; it is kept again when they grow by 64 MiB over the most they held (default 1024; it was 1536, which the open world's ~1.5 GB never reached) |
+| `VICTORY_POOL_MOVE=1`, `VICTORY_POOL_MOVE_MB=128` | Textures in use are moved out of texture blocks being emptied, up to that many MB a second (off by default; fewer grey slots here, at the cost of re-uploads) |
+| `VICTORY_KEEP_GPU_WRITTEN=0` | Uploads from title memory overwrite what a GPU copy wrote into a texture since (default: kept; the "confetti" on faces and shirts) |
 | `VICTORY_VRAM_BUDGET_MB=9216` | A ceiling on the card's budget everything sized from it works to |
 | `VICTORY_UM_RESIDENCY_LOG=<ms>` | Every `<ms>`: how much title memory the card sees in card pools and in RAM pools, the live pools of each kind, the driver's use and budget of each heap, and the RAM-bound pages by 256 MiB of the title's space (after dfmbrollins/victory-linux-nvidia 8aa2e6c). Street route, RT on: 3.7 GB in card pools, 11.1 GB in RAM pools, card heap 8.6 of 10.1 GB; the card reads ~2.2 GB/s over PCIe with RT on or off |
 | `VICTORY_UM_PIPEDUMP=<dir>` | The layer writes each pipeline request (its parts hashed) and each device to `<dir>`, to compare two runs |
 | `VICTORY_UM_PIPECHECK=1`, `2`, `3` | The layer makes a compute pipeline that took over a second again: from its cache's data (`1`); from the data an earlier run kept in the dump folder, kept with the cache (`2`) or alone (`3`) |
+
+## Trying another translation of a few programs
+
+Every change to the translator's sources translates every program again: a
+translation on disk is taken only if it was made by the same sources
+(`VICTORY_SHADER_SOURCE_HASH`, `crates/victory-shader/build.rs`), so the next
+start repairs ~25,700 translations (~20 minutes) and the next warm makes all
+~94,000 pipelines again (68 minutes on an RTX 4070). To try something on a
+few programs without that, the translator has switches that name programs
+(`crates/victory-shader/src/emit/switches.rs`), all off unless set:
+
+| Switch | What it does to the programs it names |
+|---|---|
+| `VICTORY_RETRANSLATE=<programs>:<tag>` | A translation key of their own for each tag: change the tag with any switch below and only these programs are translated again (the rest come from the cache) |
+| `VICTORY_HALVES_SYNC=<programs>` | Where a console wave runs as two host waves that exchange through LDS: every meeting a group barrier with every memory fence, and one more barrier before the exchange's write |
+| `VICTORY_WAVE_FORM=<programs>:<form>` | A console wave64 compute program on 32-lane waves takes this form first if it translates there: `early-outs`, `skips`, `local`, `local-any`, `pair` |
+| `VICTORY_F16_ROUND=<programs>:zero`, `:nearest` or `:clamp` | 16-bit float results rounded toward zero or to nearest whatever the host's `f32tof16` does (driver 615 rounded toward zero, 620.73 to nearest: `wave64_tests`), or (`clamp`) the host's with a finite overflow kept at ±65504 instead of infinity |
+| `VICTORY_D16_TYPED=<programs>:float` | Their 16-bit channels of typed buffer views not moved as integers (raw bits through a view of unknown format, undefined for a float format) but as floats through the view's format (77 programs move them so) |
+| `VICTORY_LDS_WHOLE=face` or `=<hashes>` | The face network's programs (or those named) given 32 KiB less 512 bytes of shared memory instead of their header's size, the translator's own dwords after it: their accesses past the header's size stay in their own part (the mandy project PR #3262 gives them 32 KiB). A translation key of their own; no effect seen on 620.73's lips |
+
+`<programs>` is a comma list of the 16 hex digits run logs name shaders by,
+or `@<file>` with such hashes (a Windows path: `Z:\home\...`); several
+entries are separated by `;`. With every switch unset the translations are
+byte for byte what they were (checked over all 26,503 containers).
+
+Example: the face network rounded toward zero, nothing else touched:
+
+```sh
+VICTORY_RETRANSLATE='@Z:\home\me\face.txt:f16zero' VICTORY_F16_ROUND='@Z:\home\me\face.txt:zero' ./run.sh play
+```
 
 ## Testing the layer alone
 

@@ -2364,7 +2364,13 @@ impl<'a> Lower<'a> {
         let mut maybe_partial_wave = false;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            // the face programs' accesses past their header's size stay in
+            // their own part, the translator's dwords after it (`lds_whole`)
+            s.lds_dwords = if super::lds_whole::on() {
+                cs.lds_bytes().max(super::lds_whole::WHOLE_BYTES)
+            } else {
+                cs.lds_bytes()
+            } / 4;
             let is_mask = |v: Value| x.st.masks.contains_key(&v) || x.st.highs.contains_key(&v);
             let phi_reads_mask = p.blocks.iter().flat_map(|b| &b.phis).any(|phi| {
                 !is_mask(phi.value)
@@ -5824,6 +5830,41 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// `f` as an f16 in the low bits by the host's own conversion (`legacyF32ToF16`, which
+    /// rounds toward zero on NVIDIA's driver 615 and to nearest on 620.73: `wave64_tests`), or
+    /// for the programs `VICTORY_F16_ROUND` names ([`super::switches`]) `zero` (toward zero,
+    /// as 615 did) or `nearest` (to nearest, ties to even, as the console does) whatever the
+    /// host's conversion does.
+    /// `clamp`: the host's conversion, with a finite `f` past the largest half kept at
+    /// ±65504 instead of ±infinity (what rounding toward zero gives there): for telling an
+    /// overflow from the last place.
+    fn host_f16(&mut self, f: V) -> V {
+        match super::switches::current("VICTORY_F16_ROUND").as_deref() {
+            Some("zero") => self.f16_toward_zero(f),
+            Some("nearest") => self.f16_nearest(f),
+            Some("clamp") => {
+                let (c, i32t) = (self.cur, self.s.t.i32);
+                let h = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+                // an infinite half (either sign) from a finite f32
+                let magnitude = self.s.m.i32(0x7FFF);
+                let m = self.s.m.bin(c, Bin::And, h, magnitude);
+                let infinity = self.s.m.i32(0x7C00);
+                let inf = self.s.m.cmp(c, pred::EQ, m, infinity);
+                let fa = self.unary(6, f);
+                let big = self.s.m.f32(f32::MAX.to_bits());
+                let finite = self.s.m.cmp(c, pred::OLE, fa, big);
+                let over = self.s.m.bin(c, Bin::And, inf, finite);
+                let one = self.s.m.i32(1);
+                let largest = self.s.m.bin(c, Bin::Sub, h, one);
+                self.s.m.select(c, over, largest, h)
+            }
+            _ => {
+                let (c, i32t) = (self.cur, self.s.t.i32);
+                self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+            }
+        }
+    }
+
     /// `f` as an f16 in the low bits, rounded toward zero: the nearest-even
     /// conversion, one step back toward zero where it rounded away (which
     /// also turns an overflow to infinity into the largest finite half).
@@ -6365,9 +6406,16 @@ impl<'a> Lower<'a> {
         cl
     }
 
-    /// A group barrier with an LDS fence in `block`.
+    /// A group barrier with an LDS fence in `block` (with every memory fence for programs
+    /// `VICTORY_HALVES_SYNC` names, [`super::switches`]).
     fn group_sync(&mut self, block: usize) {
-        let mode = self.s.m.i32(MEETING_MODE);
+        const ALL_FENCES: u32 = MEETING_MODE | 2;
+        let mode = if super::switches::current("VICTORY_HALVES_SYNC").is_some() {
+            ALL_FENCES
+        } else {
+            MEETING_MODE
+        };
+        let mode = self.s.m.i32(mode);
         let void = self.s.t.void;
         self.s
             .op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -6492,6 +6540,11 @@ impl<'a> Lower<'a> {
         let index = self.s.m.bin(at, Bin::Add, pair, half);
         let lds = self.s.lds();
         let ptr = self.s.m.element(at, lds, index);
+        // (`VICTORY_HALVES_SYNC`: a further barrier before the write, where the halves meet
+        // on group barriers; not with pair meetings, which keep group barriers out of branches)
+        if self.pair_meet.is_none() && super::switches::current("VICTORY_HALVES_SYNC").is_some() {
+            self.group_sync(at);
+        }
         self.s.m.store(at, ptr, mine);
         self.half_meet(at);
         let one = self.s.m.i32(1);
@@ -11714,9 +11767,8 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.i32(0xFFFF);
                 self.s.m.bin(c, Bin::And, x, m)
             } else {
-                let (f, i32t) = (self.as_float(x), self.s.t.i32);
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                let f = self.as_float(x);
+                self.host_f16(f)
             });
         }
         let mut out = Vec::new();
@@ -13724,9 +13776,7 @@ impl<'a> Lower<'a> {
                     Some(o) => self.i32_of(o)?,
                     None => self.s.m.i32(0),
                 };
-                let h = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[r]);
+                let h = self.host_f16(r);
                 let (keep, h) = if name == "v_fma_mixhi_f16" {
                     let k16 = self.s.m.i32(16);
                     (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
@@ -13751,9 +13801,7 @@ impl<'a> Lower<'a> {
             "v_cvt_f16_f32" if v.opsel == 0 => {
                 // Rounded to nearest even (the MODE default) into the low half.
                 let a = f(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[a]);
+                let r = self.host_f16(a);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 16-bit result outside a VGPR");
                 };
@@ -14607,7 +14655,7 @@ impl<'a> Lower<'a> {
             let h = if f16_nearest_on() {
                 l.f16_nearest(f)
             } else {
-                l.s.op(l.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                l.host_f16(f)
             };
             l.write_half(inst, h, guard)
         };
@@ -14940,7 +14988,7 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
-        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let f32t = self.s.t.f32;
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();
@@ -14976,8 +15024,7 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                self.host_f16(f)
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
@@ -15934,10 +15981,7 @@ impl<'a> Lower<'a> {
                         None => Ok(None),
                     }
                 };
-                let to_f16 = |l: &mut Self, f: V| {
-                    let i32t = l.s.t.i32;
-                    l.s.op(l.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
-                };
+                let to_f16 = |l: &mut Self, f: V| l.host_f16(f);
                 let h = 2 * attribute.channel + u8::from(attribute.high);
                 let c = self.cur;
                 if name == "v_interp_p1ll_f16" {
@@ -17001,9 +17045,7 @@ impl<'a> Lower<'a> {
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats (rounded to
                 // nearest even); integer formats would keep 16 bits.
-                let i32t = self.s.t.i32;
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+                self.host_f16(x)
             } else {
                 self.as_int(x)
             });
@@ -17261,8 +17303,13 @@ impl<'a> Lower<'a> {
         let log_write = self.write_pages
             && self.table_place(src) == Some(super::write_pages::TABLE)
             && (store || atomic.is_some());
+        // (`VICTORY_D16_TYPED=<programs>:float`: not for the programs it names, whose 16-bit
+        // channels then go through the view's format as floats, [`super::switches`])
+        let raw_halves = super::switches::current("VICTORY_D16_TYPED").as_deref() != Some("float");
         let place = typed.then(|| self.table_place(src)).flatten().filter(|p| {
-            self.halves_only.contains(p) && (d16 || self.format_load_read_as_halves(inst))
+            raw_halves
+                && self.halves_only.contains(p)
+                && (d16 || self.format_load_read_as_halves(inst))
         });
         let halves = place.is_some();
         if let Some(place) = place {
@@ -17797,7 +17844,6 @@ impl<'a> Lower<'a> {
                 None
             };
             let k16 = self.s.m.i32(16);
-            let i32t = self.s.t.i32;
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
@@ -17806,9 +17852,7 @@ impl<'a> Lower<'a> {
                         let low = self.s.m.i32(0xffff);
                         self.s.m.bin(c, Bin::And, f, low)
                     } else {
-                        let mut h = self
-                            .s
-                            .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+                        let mut h = self.host_f16(f);
                         if let Some((int, _)) = integer {
                             let bits = self.as_int(f);
                             let low = self.s.m.i32(0xFFFF);

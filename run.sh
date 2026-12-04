@@ -53,6 +53,9 @@ export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1
 # places every run, so the driver's cache keeps pipelines with static samplers
 # (nvidia/README.md; VICTORY_UM_SAMPLER_PLACES= empty: not).
 [ "$gpu" = nvidia ] && export VICTORY_UM_SAMPLER_PLACES=$state/sampler-places.txt
+# NVIDIA: its compiler takes 41-79 s for the ray-traced sun shadow pipelines;
+# warm gives each 180 s (not 45) before it counts it as hung and lists it as bad.
+[ "$gpu" = nvidia ] && export VICTORY_WARM_LONGEST_S=180
 mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
 export VICTORY_GAME_DIR=$(win "$GAME") VICTORY_CACHE_DIR=$(win "$state/cache") VICTORY_DATA_DIR=$(win "$state/data")

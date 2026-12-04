@@ -278,6 +278,15 @@ pub(crate) fn levels_changed_after(start: u64) {
 
 static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+/// Starts of placed textures whose host copy was let go to move it out of a
+/// texture block being emptied (`crate::resource` `move_out`): their slots are
+/// made due at the next texture pass ([`HostHeap::texture_slots_remapped`]).
+static MOVED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+pub(crate) fn moved(starts: Vec<u64>) {
+    MOVED.lock().unwrap_or_else(|e| e.into_inner()).extend(starts);
+}
+
 /// Slots that show a placed texture from another level than the title's view
 /// in them says now, and are made from that view when the upload it needs
 /// has run ([`HostHeap::texture_slot_flip`]).
@@ -2283,11 +2292,27 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let written = std::mem::take(&mut *self.content.lock().unwrap_or_else(|e| e.into_inner()));
-        let ready = if written.is_empty() {
+        let mut ready = if written.is_empty() {
             0
         } else {
             self.written_slots(written.into_iter(), frame)
         };
+        // Slots of textures moved out of a block being emptied ([`moved`]).
+        let moved = std::mem::take(&mut *MOVED.lock().unwrap_or_else(|e| e.into_inner()));
+        if !moved.is_empty() {
+            let mut slots: Vec<u32> = {
+                let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+                moved.iter().flat_map(|&start| placed.slots_at(start)).collect()
+            };
+            slots.sort_unstable();
+            slots.dedup();
+            slots.retain(|&slot| !self.tabled_lately(slot, frame));
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for &slot in &slots {
+                textures.changed(slot, frame, frame + 1);
+            }
+            ready += slots.len();
+        }
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
             return ready;
@@ -2524,7 +2549,18 @@ impl HostHeap {
                 Kin::Same => true,
                 kin => crate::resource::room_lately() && kin.kept(KEEP_SHOWN),
             });
-            if shown == 0 || !kept {
+            let own = std::ptr::from_ref(self) as usize;
+            // (`VICTORY_NO_NEUTRAL`: a slot that shows the tiny copy of this
+            // very texture goes on showing it.)
+            let tiny = shown == 0
+                && super::noneutral::on()
+                && super::noneutral::shows(own, index, key, self.kept_now(index).as_ref());
+            if tiny {
+                super::noneutral::held_again(own, index, handle, key);
+            } else if shown == 0 || !kept {
+                if shown == 0 && super::noneutral::on() {
+                    super::noneutral::left(own, index, false);
+                }
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
                 self.quick_is(index, 0);
@@ -2533,6 +2569,9 @@ impl HostHeap {
                 self.put(index);
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
+                if kept.is_some() && super::noneutral::on() {
+                    super::noneutral::want(own, index, handle, key);
+                }
                 self.keep(index, kept);
             }
             stale
@@ -2591,6 +2630,9 @@ impl HostHeap {
     /// ([`HostHeap::texture_slot_flip`]); returns how many.
     pub(crate) fn texture_slots_flip(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
+        if super::noneutral::on() {
+            self.tiny_copies();
+        }
         let finished = crate::host::submissions().1;
         let ready: Vec<Flip> = {
             let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2657,6 +2699,9 @@ impl HostHeap {
                 self.put(f.index);
                 #[cfg(feature = "diagnostics")]
                 let was = shown;
+                if shown == 0 && super::noneutral::on() {
+                    super::noneutral::left(std::ptr::from_ref(self) as usize, f.index, true);
+                }
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
@@ -3032,6 +3077,89 @@ impl HostHeap {
             null_buffer_view(self.at(self.raw + index));
             self.put(self.raw + index);
         }
+    }
+
+    /// The texture slot `index` views now, if one of the host's.
+    fn kept_now(&self, index: u32) -> Option<ID3D12Resource> {
+        self.kept
+            .get(index as usize)?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// `VICTORY_NO_NEUTRAL` ([`super::noneutral`]): makes the tiny copies
+    /// asked for in frames before this one, of slots that still show the
+    /// neutral texture of the same record, and puts in their slots those
+    /// whose copy on the card has run.
+    fn tiny_copies(&self) {
+        use super::noneutral::{self, COUNTS};
+        use std::sync::atomic::Ordering::Relaxed;
+        let began = std::time::Instant::now();
+        let own = std::ptr::from_ref(self) as usize;
+        let still = |index: u32, handle: u64, key: u64| {
+            self.made.get(index) == Some(0) && record_key(handle) == key
+        };
+        let Some(device) = crate::host::host().map(|h| &h.device) else {
+            return;
+        };
+        let mut asked = Vec::new();
+        for want in noneutral::wanted_before(own, crate::frame::current()) {
+            let view = {
+                let _made = self.made.lock(want.index);
+                if still(want.index, want.handle, want.key) {
+                    view_at(want.key as u32, (want.key >> 32) as u32)
+                } else {
+                    None
+                }
+            };
+            match view {
+                Some(view) => asked.push((want, view)),
+                None => {
+                    COUNTS.stale.fetch_add(1, Relaxed);
+                }
+            }
+        }
+        if !asked.is_empty() {
+            noneutral::hand(asked);
+        }
+        for m in noneutral::ready(own) {
+            let w = m.want;
+            let _made = self.made.lock(w.index);
+            let shown = still(w.index, w.handle, w.key)
+                && noneutral::stand_in_view(
+                    device,
+                    &m.tiny,
+                    m.dimension,
+                    m.format,
+                    m.mapping,
+                    self.at(w.index),
+                );
+            if !shown {
+                COUNTS.dropped.fetch_add(1, Relaxed);
+                continue;
+            }
+            #[cfg(feature = "diagnostics")]
+            note_before(w.index, 0, "tiny copy");
+            self.put(w.index);
+            noneutral::showing(own, w.index, w.key, &m.tiny, m.digest);
+            self.keep(w.index, Some(m.tiny));
+            COUNTS.shown.fetch_add(1, Relaxed);
+            if w.refresh {
+                COUNTS.refreshed.fetch_add(1, Relaxed);
+            }
+            noneutral::trace(
+                own,
+                w.index,
+                if w.refresh {
+                    "a new tiny copy, its texture's bytes changed"
+                } else {
+                    "tiny copy"
+                },
+                w.key,
+            );
+        }
+        noneutral::frame_done(began.elapsed().as_nanos() as u64);
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
@@ -4804,7 +4932,7 @@ fn make_descriptor(
             Some(None)
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(device));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)

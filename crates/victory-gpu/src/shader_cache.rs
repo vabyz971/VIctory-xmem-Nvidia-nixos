@@ -202,8 +202,18 @@ fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     if victory_shader::emit::loop_probe::applies_to(container) {
         key = blake3::derive_key(&victory_shader::emit::loop_probe::revision(), build);
     }
+    if victory_shader::emit::guarded_joins::applies_to(container) {
+        key = blake3::derive_key(victory_shader::emit::guarded_joins::revision(), build);
+    }
+    if victory_shader::emit::lds_whole::applies_to(container) {
+        key = blake3::derive_key(&victory_shader::emit::lds_whole::revision(), build);
+    }
     if victory_shader::emit::sick::applies_to(container) {
         key = blake3::derive_key(&victory_shader::emit::sick::revision(), build);
+    }
+    // (programs named to be translated again: `victory_shader::emit::switches`)
+    if let Some(tag) = victory_shader::emit::switches::retranslate_tag(container) {
+        key = blake3::derive_key(&tag, &key);
     }
     [&key[..], container].concat()
 }

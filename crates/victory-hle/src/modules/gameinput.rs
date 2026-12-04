@@ -423,6 +423,545 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
+/// A playthrough's input written to a file and played back from one, so that
+/// test runs follow the same path: `VICTORY_INPUT_RECORD=<file>` writes every
+/// change of what a device gives the title (pads, the stand-in pad that
+/// carries keys and mouse buttons, the keyboard) and every mouse movement;
+/// `VICTORY_INPUT_REPLAY=<file>` gives the title those instead, at the same
+/// times. Times count from the world's first frames
+/// (`victory_gpu::frame::scripted_world`), so loading that takes longer does
+/// not shift them; before then the real input goes through (menus,
+/// `AUTO_ENTER`). The mouse is played as the movements it made, not as the
+/// camera stick made of them, which depends on the frame time: the stick is
+/// made again from them at the replay's own frames, and the stand-in pad's
+/// recorded right stick is not used. A change is shown for at least one poll
+/// before the next of the same device (a key tapped between two polls is not
+/// lost). While a file plays the real input counts for nothing but Escape,
+/// which ends the playback. Off unless set; a run that plays a file records
+/// none. In release builds too.
+///
+/// A line is `<ms> <device> -` (no device), `<ms> <device> p <buttons>
+/// <triggers, sticks as f32 bits>`, `<ms> <device> k <scan>,<char>,<key>,<dead>
+/// ...` (keys held) or `<ms> m <dx> <dy>` (a mouse movement, f32 bits),
+/// numbers in hex; `#` starts a comment.
+mod tape {
+    use super::{DEVICES, FALLBACK, KeyState, PadState, Value};
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    /// What one device gives: nothing, a pad, keys held.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) enum Item {
+        Gone,
+        Pad(PadState),
+        Keys(Vec<KeyState>),
+    }
+
+    impl Item {
+        pub(super) fn of(value: &Option<Value>) -> Item {
+            match value {
+                None => Item::Gone,
+                Some(Value::Pad(p)) => Item::Pad(*p),
+                Some(Value::Keys(k)) => Item::Keys(k.clone()),
+            }
+        }
+
+        fn value(&self) -> Option<Value> {
+            match self {
+                Item::Gone => None,
+                Item::Pad(p) => Some(Value::Pad(*p)),
+                Item::Keys(k) => Some(Value::Keys(k.clone())),
+            }
+        }
+    }
+
+    /// A line of the file.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) enum Step {
+        Device(usize, Item),
+        Mouse(f32, f32),
+    }
+
+    pub(super) fn line(ms: u64, step: &Step) -> String {
+        match step {
+            Step::Mouse(dx, dy) => format!("{ms:x} m {:x} {:x}", dx.to_bits(), dy.to_bits()),
+            Step::Device(device, Item::Gone) => format!("{ms:x} {device:x} -"),
+            Step::Device(device, Item::Pad(p)) => format!(
+                "{ms:x} {device:x} p {:x} {:x} {:x} {:x} {:x} {:x} {:x}",
+                p.buttons,
+                p.left_trigger.to_bits(),
+                p.right_trigger.to_bits(),
+                p.left_x.to_bits(),
+                p.left_y.to_bits(),
+                p.right_x.to_bits(),
+                p.right_y.to_bits()
+            ),
+            Step::Device(device, Item::Keys(keys)) => {
+                let mut l = format!("{ms:x} {device:x} k");
+                for k in keys {
+                    l += &format!(
+                        " {:x},{:x},{:x},{:x}",
+                        k.scan_code,
+                        k.code_point,
+                        k.virtual_key,
+                        u8::from(k.dead_key)
+                    );
+                }
+                l
+            }
+        }
+    }
+
+    pub(super) fn parse(text: &str) -> Option<(u64, Step)> {
+        let text = text.split('#').next()?.trim();
+        let mut words = text.split_whitespace();
+        let ms = u64::from_str_radix(words.next()?, 16).ok()?;
+        let hex = |w: &str| u32::from_str_radix(w, 16).ok();
+        let who = words.next()?;
+        if who == "m" {
+            let n: Vec<u32> = words.map(hex).collect::<Option<_>>()?;
+            let [dx, dy] = n[..] else {
+                return None;
+            };
+            return Some((ms, Step::Mouse(f32::from_bits(dx), f32::from_bits(dy))));
+        }
+        let device = usize::from_str_radix(who, 16).ok().filter(|&d| d < DEVICES)?;
+        let item = match words.next()? {
+            "-" => Item::Gone,
+            "p" => {
+                let n: Vec<u32> = words.map(hex).collect::<Option<_>>()?;
+                let [buttons, lt, rt, lx, ly, rx, ry] = n[..] else {
+                    return None;
+                };
+                Item::Pad(PadState {
+                    buttons,
+                    left_trigger: f32::from_bits(lt),
+                    right_trigger: f32::from_bits(rt),
+                    left_x: f32::from_bits(lx),
+                    left_y: f32::from_bits(ly),
+                    right_x: f32::from_bits(rx),
+                    right_y: f32::from_bits(ry),
+                })
+            }
+            "k" => Item::Keys(
+                words
+                    .map(|w| {
+                        let n: Vec<u32> = w.split(',').map(hex).collect::<Option<_>>()?;
+                        let [scan_code, code_point, key, dead] = n[..] else {
+                            return None;
+                        };
+                        Some(KeyState {
+                            scan_code,
+                            code_point,
+                            virtual_key: u8::try_from(key).ok()?,
+                            dead_key: dead != 0,
+                        })
+                    })
+                    .collect::<Option<_>>()?,
+            ),
+            _ => return None,
+        };
+        Some((ms, Step::Device(device, item)))
+    }
+
+    /// The stand-in pad without its right stick (made of the mouse
+    /// movements, which the file holds themselves).
+    fn without_mouse_stick(device: usize, item: Item) -> Item {
+        match item {
+            Item::Pad(mut p) if device == FALLBACK => {
+                p.right_x = 0.0;
+                p.right_y = 0.0;
+                Item::Pad(p)
+            }
+            other => other,
+        }
+    }
+
+    struct Record {
+        file: std::fs::File,
+        last: [Option<Item>; DEVICES],
+        lines: u64,
+    }
+
+    struct Replay {
+        steps: Vec<(u64, Step)>,
+        at: usize,
+        now: [Option<Item>; DEVICES],
+        /// Whether `now`'s value was given the title once.
+        shown: [bool; DEVICES],
+        /// Mouse movements due and not yet taken; the sums of those in the
+        /// file and of those taken.
+        moves: [f64; 2],
+        file_moves: [f64; 2],
+        taken_moves: [f64; 2],
+        done: bool,
+    }
+
+    impl Replay {
+        fn new(steps: Vec<(u64, Step)>) -> Replay {
+            let mut file_moves = [0.0; 2];
+            for (_, s) in &steps {
+                if let Step::Mouse(dx, dy) = s {
+                    file_moves[0] += f64::from(*dx);
+                    file_moves[1] += f64::from(*dy);
+                }
+            }
+            Replay {
+                steps,
+                at: 0,
+                now: Default::default(),
+                shown: [true; DEVICES],
+                moves: [0.0; 2],
+                file_moves,
+                taken_moves: [0.0; 2],
+                done: false,
+            }
+        }
+
+        /// Takes the steps due at `ms`: a device's next change waits until
+        /// its last was shown.
+        fn advance(&mut self, ms: u64) {
+            while let Some((at, step)) = self.steps.get(self.at) {
+                if *at > ms {
+                    break;
+                }
+                match step {
+                    Step::Mouse(dx, dy) => {
+                        self.moves[0] += f64::from(*dx);
+                        self.moves[1] += f64::from(*dy);
+                    }
+                    Step::Device(d, item) => {
+                        if !self.shown[*d] {
+                            break;
+                        }
+                        self.now[*d] = Some(item.clone());
+                        self.shown[*d] = false;
+                    }
+                }
+                self.at += 1;
+            }
+        }
+
+        fn end(&mut self, ms: u64, why: &str) {
+            if self.done {
+                return;
+            }
+            self.done = true;
+            let last = self.steps.last().map_or(0, |s| s.0);
+            tracing::info!(
+                ms,
+                file_last_ms = last,
+                played = self.at,
+                of = self.steps.len(),
+                file_mouse_x = self.file_moves[0],
+                file_mouse_y = self.file_moves[1],
+                taken_mouse_x = self.taken_moves[0],
+                taken_mouse_y = self.taken_moves[1],
+                "input tape: playback ended ({why}); the real input again"
+            );
+        }
+    }
+
+    enum Mode {
+        Off,
+        Record(Record),
+        Replay(Replay),
+    }
+
+    static MODE: Mutex<Option<Mode>> = Mutex::new(None);
+
+    fn open() -> Mode {
+        if let Some(path) = std::env::var_os("VICTORY_INPUT_REPLAY").filter(|v| !v.is_empty()) {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                tracing::warn!(?path, "input tape: the file to play cannot be read");
+                return Mode::Off;
+            };
+            let mut steps = Vec::new();
+            for (n, l) in text.lines().enumerate() {
+                if l.split('#').next().is_none_or(|t| t.trim().is_empty()) {
+                    continue;
+                }
+                match parse(l) {
+                    Some(step) => steps.push(step),
+                    None => tracing::warn!(line = n + 1, "input tape: a line not understood, left out"),
+                }
+            }
+            // (Stable: a device's changes keep their order.)
+            steps.sort_by_key(|s| s.0);
+            tracing::info!(
+                ?path,
+                steps = steps.len(),
+                last_ms = steps.last().map_or(0, |s| s.0),
+                "input tape: played from the world's first frames on"
+            );
+            return Mode::Replay(Replay::new(steps));
+        }
+        if let Some(path) = std::env::var_os("VICTORY_INPUT_RECORD").filter(|v| !v.is_empty()) {
+            match std::fs::File::create(&path) {
+                Ok(mut file) => {
+                    let _ = writeln!(
+                        file,
+                        "# input tape: ms from the world's first frames, device or m(ouse), what it gives (hex)"
+                    );
+                    tracing::info!(?path, "input tape: recorded from the world's first frames on");
+                    return Mode::Record(Record {
+                        file,
+                        last: Default::default(),
+                        lines: 0,
+                    });
+                }
+                Err(e) => tracing::warn!(?path, %e, "input tape: the file cannot be written"),
+            }
+        }
+        Mode::Off
+    }
+
+    /// Milliseconds since the world's first frames, once they came.
+    fn world_ms() -> Option<u64> {
+        #[cfg(windows)]
+        {
+            victory_gpu::frame::scripted_world().map(|t| t.as_millis() as u64)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    fn with<T>(f: impl FnOnce(&mut Mode, u64) -> T, off: T) -> T {
+        let mut mode = MODE.lock().unwrap_or_else(|e| e.into_inner());
+        let mode = mode.get_or_insert_with(open);
+        if matches!(mode, Mode::Off) {
+            return off;
+        }
+        match world_ms() {
+            Some(ms) => f(mode, ms),
+            None => off,
+        }
+    }
+
+    /// What device `device` gives the title now: `value`, the real one, or
+    /// the file's ([`self`]).
+    pub(super) fn pass(device: usize, value: Option<Value>) -> Option<Value> {
+        let mut value = Some(value);
+        let given = with(
+            |mode, ms| step(mode, device, value.take().flatten(), ms),
+            None,
+        );
+        match value {
+            // (Off, or before the world.)
+            Some(v) => v,
+            None => given,
+        }
+    }
+
+    /// A mouse movement of `dx`, `dy` (as the camera takes them): whether
+    /// it counts (not while a file plays); recorded if a file is written.
+    pub(super) fn mouse_moved(dx: f32, dy: f32) -> bool {
+        with(
+            |mode, ms| match mode {
+                Mode::Record(r) => {
+                    let _ = writeln!(r.file, "{}", line(ms, &Step::Mouse(dx, dy)));
+                    r.lines += 1;
+                    true
+                }
+                Mode::Replay(r) => r.done,
+                Mode::Off => true,
+            },
+            true,
+        )
+    }
+
+    /// The file's mouse movements due now and not taken yet, to be made the
+    /// camera stick at this frame.
+    pub(super) fn mouse_due() -> [f32; 2] {
+        with(
+            |mode, ms| match mode {
+                Mode::Replay(r) if !r.done => {
+                    r.advance(ms);
+                    let m = std::mem::take(&mut r.moves);
+                    r.taken_moves[0] += m[0];
+                    r.taken_moves[1] += m[1];
+                    [m[0] as f32, m[1] as f32]
+                }
+                _ => [0.0; 2],
+            },
+            [0.0; 2],
+        )
+    }
+
+    fn step(mode: &mut Mode, device: usize, value: Option<Value>, ms: u64) -> Option<Value> {
+        match mode {
+            Mode::Off => value,
+            Mode::Record(r) => {
+                let item = without_mouse_stick(device, Item::of(&value));
+                if r.last[device].as_ref() != Some(&item) {
+                    let _ = writeln!(r.file, "{}", line(ms, &Step::Device(device, item.clone())));
+                    r.lines += 1;
+                    r.last[device] = Some(item);
+                }
+                value
+            }
+            Mode::Replay(r) => {
+                if r.done {
+                    return value;
+                }
+                if let Some(Value::Keys(keys)) = &value
+                    && keys.iter().any(|k| k.virtual_key == 0x1B)
+                {
+                    r.end(ms, "Escape");
+                    return value;
+                }
+                r.advance(ms);
+                if r.at == r.steps.len() && r.shown.iter().all(|&s| s) {
+                    r.end(ms, "its end");
+                    return value;
+                }
+                let Some(item) = &r.now[device] else {
+                    // (Not in the file yet: as recorded, nothing changed.)
+                    return value;
+                };
+                r.shown[device] = true;
+                match (item.value(), &value) {
+                    // The stand-in pad's right stick: made of the file's mouse
+                    // movements at this frame.
+                    (Some(Value::Pad(mut p)), Some(Value::Pad(live))) if device == FALLBACK => {
+                        p.right_x = live.right_x;
+                        p.right_y = live.right_y;
+                        Some(Value::Pad(p))
+                    }
+                    (given, _) => given,
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn pad(buttons: u32, lx: f32) -> PadState {
+            PadState {
+                buttons,
+                left_x: lx,
+                ..PadState::default()
+            }
+        }
+
+        #[test]
+        fn lines_read_back_what_was_written() {
+            let keys = vec![
+                KeyState {
+                    scan_code: 0x11,
+                    code_point: 0x77,
+                    virtual_key: b'W',
+                    dead_key: false,
+                },
+                KeyState {
+                    scan_code: 0xE04B,
+                    code_point: 0,
+                    virtual_key: 0x25,
+                    dead_key: true,
+                },
+            ];
+            for step in [
+                Step::Device(5, Item::Gone),
+                Step::Device(4, Item::Pad(pad(0x1004, -0.5))),
+                Step::Device(5, Item::Keys(keys)),
+                Step::Device(5, Item::Keys(Vec::new())),
+                Step::Mouse(-3.0, 12.5),
+            ] {
+                let l = line(1234, &step);
+                assert_eq!(parse(&l), Some((1234, step)), "{l}");
+            }
+            assert_eq!(parse("# a comment"), None);
+            assert_eq!(parse("10 9 -"), None, "no such device");
+            assert_eq!(parse("10 1 p 1 2"), None, "a pad of two numbers");
+        }
+
+        fn replay(steps: Vec<(u64, Step)>) -> Mode {
+            Mode::Replay(Replay::new(steps))
+        }
+
+        fn lx(v: Option<Value>) -> f32 {
+            match v {
+                Some(Value::Pad(p)) => p.left_x,
+                _ => f32::NAN,
+            }
+        }
+
+        #[test]
+        fn a_recording_plays_back_at_its_times_until_escape() {
+            let mut mode = replay(vec![
+                (0, Step::Device(4, Item::Pad(pad(0, 0.0)))),
+                (100, Step::Device(4, Item::Pad(pad(0, 1.0)))),
+                (300, Step::Device(4, Item::Pad(pad(0, 0.0)))),
+                (900, Step::Device(4, Item::Pad(pad(0, 0.0)))),
+            ]);
+            let real = || Some(Value::Pad(pad(8, -1.0)));
+            assert_eq!(lx(step(&mut mode, 4, real(), 50)), 0.0);
+            assert_eq!(lx(step(&mut mode, 4, real(), 150)), 1.0);
+            // A device the file has nothing for yet keeps the real value.
+            assert_eq!(lx(step(&mut mode, 0, real(), 150)), -1.0);
+            assert_eq!(lx(step(&mut mode, 4, real(), 400)), 0.0);
+            let escape = Some(Value::Keys(vec![KeyState {
+                virtual_key: 0x1B,
+                ..KeyState::default()
+            }]));
+            step(&mut mode, 5, escape, 500);
+            assert_eq!(lx(step(&mut mode, 4, real(), 600)), -1.0, "ended by Escape");
+        }
+
+        /// A key down and up between two polls is shown for a poll each.
+        #[test]
+        fn a_tap_between_two_polls_is_not_lost() {
+            let w = KeyState {
+                virtual_key: b'W',
+                ..KeyState::default()
+            };
+            let mut mode = replay(vec![
+                (0, Step::Device(5, Item::Keys(Vec::new()))),
+                (10, Step::Device(5, Item::Keys(vec![w]))),
+                (12, Step::Device(5, Item::Keys(Vec::new()))),
+                (1000, Step::Device(5, Item::Keys(Vec::new()))),
+            ]);
+            let keys = |v: Option<Value>| match v {
+                Some(Value::Keys(k)) => k.len(),
+                _ => 99,
+            };
+            assert_eq!(keys(step(&mut mode, 5, None, 0)), 0);
+            assert_eq!(keys(step(&mut mode, 5, None, 30)), 1, "the tap");
+            assert_eq!(keys(step(&mut mode, 5, None, 31)), 0);
+        }
+
+        /// The mouse movements are taken as their sum since the last frame,
+        /// and the stand-in pad keeps the live right stick.
+        #[test]
+        fn mouse_movements_are_summed_and_the_stick_made_anew() {
+            let mut mode = replay(vec![
+                (0, Step::Device(4, Item::Pad(pad(2, 0.5)))),
+                (5, Step::Mouse(1.0, 2.0)),
+                (8, Step::Mouse(3.0, -1.0)),
+                (20, Step::Mouse(10.0, 0.0)),
+                (500, Step::Device(4, Item::Pad(pad(0, 0.0)))),
+            ]);
+            let Mode::Replay(r) = &mut mode else { unreachable!() };
+            r.advance(10);
+            assert_eq!(std::mem::take(&mut r.moves), [4.0, 1.0]);
+            r.advance(30);
+            assert_eq!(r.moves, [10.0, 0.0]);
+            let live = Some(Value::Pad(PadState {
+                right_x: 0.25,
+                ..pad(0, -1.0)
+            }));
+            match step(&mut mode, 4, live, 30) {
+                Some(Value::Pad(p)) => assert_eq!((p.buttons, p.left_x, p.right_x), (2, 0.5, 0.25)),
+                _ => panic!("not a pad"),
+            }
+        }
+    }
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
@@ -1028,6 +1567,7 @@ impl State {
         now: u64,
         events: &mut Vec<Event>,
     ) {
+        let value = tape::pass(index, value);
         let slot = &mut self.slots[index];
         let was = slot.connected;
         slot.connected = value.is_some();
